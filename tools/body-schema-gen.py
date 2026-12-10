@@ -56,20 +56,48 @@ ONTOLOGY_JSON = Path(_ONTO) if _ONTO else None
 
 
 def _default_hermes_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home())
+    except Exception:
+        pass
     env = os.environ.get("HERMES_HOME")
     if env:
         return Path(env)
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "hermes"
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            return Path(local) / "hermes"
     return Path.home() / ".hermes"
 
 
+def _default_plugin_data_dir(hermes_home: Path) -> Path:
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+
+        return Path(plugin_data_dir("proprioception"))
+    except Exception:
+        return hermes_home / "plugin-data" / "proprioception"
+
+
+def _resolve_data_file(env_var: str, filename: str, hermes_home: Path, data_dir: Path) -> Path:
+    override = os.environ.get(env_var)
+    if override:
+        return Path(override)
+    new_path = data_dir / filename
+    if not new_path.exists():
+        legacy = hermes_home / "proprioception" / filename
+        if legacy.exists():
+            return legacy
+    return new_path
+
+
 _HERMES_HOME = _default_hermes_home()
+_DATA_DIR = _default_plugin_data_dir(_HERMES_HOME)
 SOUL_PATH = _HERMES_HOME / "SOUL.md"
-STATE_PATH = Path(os.environ.get("BODY_SCHEMA_STATE_PATH",
-                                 str(_HERMES_HOME / "proprioception" / "body-schema-state.json")))
-LOG_PATH = Path(os.environ.get("BODY_SCHEMA_LOG_PATH",
-                               str(_HERMES_HOME / "proprioception" / "body-schema-gen.log")))
+STATE_PATH = _resolve_data_file("BODY_SCHEMA_STATE_PATH", "body-schema-state.json", _HERMES_HOME, _DATA_DIR)
+LOG_PATH = _resolve_data_file("BODY_SCHEMA_LOG_PATH", "body-schema-gen.log", _HERMES_HOME, _DATA_DIR)
 
 BEGIN = "<!-- body-schema:auto:BEGIN -->"
 END = "<!-- body-schema:auto:END -->"

@@ -154,7 +154,23 @@ def _hermes_home() -> Path:
 
         return Path(get_hermes_home())
     except Exception:
-        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+        env = os.environ.get("HERMES_HOME")
+        if env:
+            return Path(env)
+        if os.name == "nt":
+            local = os.environ.get("LOCALAPPDATA")
+            if local:
+                return Path(local) / "hermes"
+        return Path.home() / ".hermes"
+
+
+def _plugin_data_dir() -> Path:
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+
+        return Path(plugin_data_dir("proprioception"))
+    except Exception:
+        return _hermes_home() / "plugin-data" / "proprioception"
 
 
 def _load_config() -> Dict[str, Any]:

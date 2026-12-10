@@ -155,12 +155,151 @@ def _ctx_bucket(tokens: int, window: int, *, hysteresis: bool = False) -> int:
     return bucket
 
 
+_CHARS_PER_TOKEN = 4
+_MSG_OVERHEAD_TOKENS = 4
+_IMAGE_PART_TYPES = frozenset({"image_url", "image", "input_image"})
+_IMAGE_TOKENS_ROUGH = 1000
+
+
+def _estimate_text_tokens(text: Any) -> int:
+    """Rough local token estimate (~4 UTF-8 bytes/token, ASCII fast path)."""
+    if not text:
+        return 0
+    s = text if isinstance(text, str) else str(text)
+    if s.isascii():
+        return (len(s) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN
+    return (len(s.encode("utf-8", "replace")) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN
+
+
+def _estimate_message_tokens(msg: Any) -> int:
+    """Rough token estimate for one chat message without touching private core modules."""
+    if not isinstance(msg, dict):
+        return _estimate_text_tokens(msg)
+    tokens = _MSG_OVERHEAD_TOKENS
+    content = msg.get("content")
+    if isinstance(content, str):
+        tokens += _estimate_text_tokens(content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, str):
+                tokens += _estimate_text_tokens(part)
+            elif isinstance(part, dict):
+                if part.get("type") in _IMAGE_PART_TYPES:
+                    tokens += _IMAGE_TOKENS_ROUGH
+                else:
+                    part_text = part.get("text") or part.get("content") or part.get("thinking")
+                    if isinstance(part_text, str):
+                        tokens += _estimate_text_tokens(part_text)
+                    else:
+                        tokens += _estimate_text_tokens(part)
+            else:
+                tokens += _estimate_text_tokens(part)
+    elif content is not None:
+        tokens += _estimate_text_tokens(content)
+
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    tokens += _estimate_text_tokens(fn.get("name"))
+                    tokens += _estimate_text_tokens(fn.get("arguments"))
+                else:
+                    tokens += _estimate_text_tokens(tc)
+            else:
+                tokens += _estimate_text_tokens(tc)
+
+    for extra_key in ("reasoning", "reasoning_content"):
+        extra = msg.get(extra_key)
+        if isinstance(extra, str) and extra:
+            tokens += _estimate_text_tokens(extra)
+    return tokens
+
+
 def _estimate_context_tokens(conversation_history: Optional[List[Dict[str, Any]]]) -> int:
     if not conversation_history:
         return 0
-    from agent.model_metadata import estimate_messages_tokens_rough
+    return sum(_estimate_message_tokens(msg) for msg in conversation_history)
 
-    return estimate_messages_tokens_rough(conversation_history)
+
+def _pos_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        n = int(val)
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_prompt_tokens(mapping: Any) -> Optional[int]:
+    """Extract provider-reported prompt tokens (including cache reads) from a turn/usage dict."""
+    if not isinstance(mapping, dict):
+        return None
+    for nested_key in ("usage", "display_metadata", "metadata"):
+        nested = mapping.get(nested_key)
+        if isinstance(nested, dict):
+            found = _usage_prompt_tokens(nested)
+            if found is not None:
+                return found
+
+    # OpenAI & Hermes canonical usage already include cache reads in prompt_tokens.
+    prompt = _pos_int(mapping.get("prompt_tokens"))
+    if prompt > 0:
+        return prompt
+
+    # Anthropic-style usage: input_tokens excludes cache_read / cache_creation tokens.
+    inp = _pos_int(mapping.get("input_tokens"))
+    cache_read = _pos_int(
+        mapping.get("cache_read_input_tokens") or mapping.get("cache_read_tokens")
+    )
+    cache_write = _pos_int(
+        mapping.get("cache_creation_input_tokens") or mapping.get("cache_write_tokens")
+    )
+    total = inp + cache_read + cache_write
+    return total if total > 0 else None
+
+
+def _provider_prompt_tokens(
+    conversation_history: Optional[List[Dict[str, Any]]],
+    last_turn: Optional[Dict[str, Any]] = None,
+) -> Optional[int]:
+    """Prefer provider-reported prompt tokens from last_turn or the latest assistant/tool turn."""
+    if isinstance(last_turn, dict):
+        from_lt = _usage_prompt_tokens(last_turn)
+        if from_lt is not None:
+            return from_lt
+    for msg in reversed(conversation_history or ()):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") in ("assistant", "tool"):
+            found = _usage_prompt_tokens(msg)
+            if found is not None:
+                return found
+    return None
+
+
+def _measure_context_tokens(
+    conversation_history: Optional[List[Dict[str, Any]]],
+    window: int,
+    last_turn: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, str]:
+    """Return ``(tokens, source)`` where source is ``provider``, ``rough``, or ``rough_clamped``.
+
+    Context engines (e.g. LCM) materialize full transcript history in
+    ``conversation_history`` even though only a compacted subset was sent on the
+    wire. Prefer provider-reported prompt tokens when present; otherwise clamp
+    the rough estimate to ``window`` so readings never exceed 100% or fire
+    spurious delta emissions on phantom history growth.
+    """
+    provider_tokens = _provider_prompt_tokens(conversation_history, last_turn)
+    if provider_tokens is not None:
+        return provider_tokens, "provider"
+    est = _estimate_context_tokens(conversation_history)
+    if window > 0 and est > window:
+        return window, "rough_clamped"
+    return est, "rough"
 
 
 def _fmt_tokens(tokens: int) -> str:
@@ -199,8 +338,17 @@ def _wrap(body: str, settings: Dict[str, Any]) -> str:
     return f"{_FENCE_OPEN}\n{note}\n\n{body}\n{_FENCE_CLOSE}"
 
 
-def _ctx_phrase(ctx_tokens: int, window: int) -> str:
-    pct = 100.0 * ctx_tokens / max(1, window)
+def _ctx_phrase(ctx_tokens: int, window: int, *, source: str = "rough") -> str:
+    if source == "provider":
+        return (
+            f"conversation {_fmt_tokens(ctx_tokens)} tokens of the "
+            f"{_fmt_tokens(window)}-token window (provider prompt)"
+        )
+    if source == "rough_clamped":
+        return (
+            f"conversation {_fmt_tokens(ctx_tokens)} of {_fmt_tokens(window)} "
+            f"(rough, clamped)"
+        )
     return (
         f"conversation {_fmt_tokens(ctx_tokens)} tokens of the "
         f"{_fmt_tokens(window)}-token window (rough count, excludes system prompt)"
@@ -209,7 +357,7 @@ def _ctx_phrase(ctx_tokens: int, window: int) -> str:
 
 def _baseline_body(
     snap: collector.Snapshot, ctx_tokens: int, window: int, bucket: int,
-    alarm_text: Optional[str] = None,
+    alarm_text: Optional[str] = None, ctx_source: str = "rough",
 ) -> Tuple[str, bool]:
     """Return (body, has_signal). All-green baselines carry no signal."""
     parts: List[str] = []
@@ -248,7 +396,7 @@ def _baseline_body(
         parts.append(f"gateway {snap.gateway_state}")
     if bucket > 0:
         signal = True
-        parts.append(_ctx_phrase(ctx_tokens, window))
+        parts.append(_ctx_phrase(ctx_tokens, window, source=ctx_source))
     body = "First status reading this session: " + "; ".join(parts) + "."
     return body, signal
 
@@ -279,8 +427,8 @@ def build_heartbeat(
     # single refreshing thread.
     snap = collector.get_snapshot(settings)
     fp = collector.fingerprint(snap)
-    ctx_tokens = _estimate_context_tokens(conversation_history)
     window = int(settings["context_window"])
+    ctx_tokens, ctx_source = _measure_context_tokens(conversation_history, window, last_turn=last_turn)
 
     # Extended senses: I/O here, outside the lock; the diff runs inside it.
     obs: Optional[Dict[str, Any]] = None
@@ -302,7 +450,9 @@ def build_heartbeat(
 
     state = _session_state(session_id)
     with state.lock:
-        out = _decide_locked(state, snap, fp, ctx_tokens, window, mode, settings, last_turn, obs)
+        out = _decide_locked(
+            state, snap, fp, ctx_tokens, window, mode, settings, last_turn, obs, ctx_source=ctx_source
+        )
     if obs is not None and ss.get("tensor"):
         # Passive: record s_t after the decision, outside the lock. Never raises.
         tensor.record(session_id=session_id, model=model, platform=platform_name, obs=obs,
@@ -321,6 +471,8 @@ def _decide_locked(
     settings: Dict[str, Any],
     last_turn: Optional[Dict[str, Any]] = None,
     obs: Optional[Dict[str, Any]] = None,
+    *,
+    ctx_source: str = "rough",
 ) -> Optional[str]:
     now = time.monotonic()
     terse = bool(settings.get("_terse"))
@@ -406,7 +558,7 @@ def _decide_locked(
                 obs["systems"], obs.get("profile") or {}, obs.get("channel_name", ""),
                 obs.get("message", ""), ATTENTION_STATES, settings["senses"].get("dependence"))
             alarm_text = senses.estimate.alarms_phrase(on_path, bg, _STATE_WORDS)
-        body, signal = _baseline_body(snap, ctx_tokens, window, bucket_down, alarm_text)
+        body, signal = _baseline_body(snap, ctx_tokens, window, bucket_down, alarm_text, ctx_source=ctx_source)
         if sense_lines:
             signal = True
             if terse:
@@ -474,9 +626,16 @@ def _decide_locked(
     if ctx_crossed_up:
         boundary = _CTX_BUCKETS[new_bucket - 1]
         pct = 100.0 * ctx_tokens / max(1, window)
+        if ctx_source == "rough_clamped":
+            pct = min(100.0, pct)
+            qualifier = ", rough, clamped"
+        elif ctx_source == "provider":
+            qualifier = ", provider prompt"
+        else:
+            qualifier = ""
         lines.append(
             f"context fill climbed past {boundary:.0%} "
-            f"(now ~{pct:.0f}% of {_fmt_tokens(window)})"
+            f"(now ~{pct:.0f}% of {_fmt_tokens(window)}{qualifier})"
         )
 
     if gap_seconds is not None:
@@ -493,7 +652,7 @@ def _decide_locked(
         if lines:
             body = f"{frame} " + "; ".join(lines) + ". Status only — act on it only if it matters to the user's request."
         else:
-            body, _ = _baseline_body(snap, ctx_tokens, window, bucket_down)
+            body, _ = _baseline_body(snap, ctx_tokens, window, bucket_down, ctx_source=ctx_source)
             body = body.replace("First status reading this session:", f"Periodic reading — {frame.rstrip(':').lower()}", 1)
         if clock_line:
             body = clock_line + ". " + body

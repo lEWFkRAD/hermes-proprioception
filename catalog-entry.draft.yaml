@@ -11,8 +11,8 @@ description: "Agent body-sense — an ephemeral delta heartbeat injected into th
 maintainer: lEWFkRAD
 tier: community
 category: general
-requires_hermes: ">=0.21.7"
-version: "0.1.0"
+requires_hermes: ">=0.23.0"
+version: "0.2.0"
 docs_url: https://github.com/lEWFkRAD/hermes-proprioception
 image: https://raw.githubusercontent.com/lEWFkRAD/hermes-proprioception/e370bfb838699501810511e2e03cfa953c71e01e/docs/banner.jpg
 capabilities:
