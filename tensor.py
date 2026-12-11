@@ -9,8 +9,9 @@ Slots are append-only: a slot name gets a fixed column index the first time it
 is seen (systems and memory notes come and go). A row stores float32 values by
 column; columns a row did not observe are NaN.
 
-Storage: <hermes_home>/proprioception/tensor.db (sqlite, local only). Bounded
-by ``tensor_max_rows`` (oldest rows pruned). Recording never raises.
+Storage: <hermes_home>/plugin-data/proprioception/tensor.db (sqlite, local
+only; falls back to legacy <hermes_home>/proprioception/tensor.db if present).
+Bounded by ``tensor_max_rows`` (oldest rows pruned). Recording never raises.
 
 Slot families
   t:*        hour_sin/hour_cos (time of day on a circle), dow, gap_min
@@ -153,9 +154,14 @@ def db_path(ss: Optional[Dict[str, Any]] = None) -> Path:
     custom = (ss or {}).get("tensor_path")
     if custom:
         return Path(custom)
-    from .senses import _hermes_home
+    from .senses import _hermes_home, _plugin_data_dir
 
-    return _hermes_home() / "proprioception" / "tensor.db"
+    data_path = _plugin_data_dir() / "tensor.db"
+    if not data_path.exists():
+        legacy = _hermes_home() / "proprioception" / "tensor.db"
+        if legacy.exists():
+            return legacy
+    return data_path
 
 
 def _connect(path: Path) -> sqlite3.Connection:

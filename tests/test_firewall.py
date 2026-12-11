@@ -127,3 +127,37 @@ def test_disabled_plugin_firewall_inert(monkeypatch):
     from plugins.proprioception.firewall import transform_llm_output
     mark_signal_fired("s3")
     assert transform_llm_output(response_text="rough one on my end", session_id="s3") is None
+
+
+def test_firewall_log_path_uses_plugin_storage(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    storage_mod = types.ModuleType("plugins.plugin_storage")
+    storage_mod.plugin_data_dir = lambda name: tmp_path / "plugin-data" / name
+    monkeypatch.setitem(sys.modules, "plugins.plugin_storage", storage_mod)
+
+    path = firewall._firewall_log_path()
+    assert path == tmp_path / "plugin-data" / "proprioception" / "firewall.log"
+
+
+def test_tensor_db_path_uses_plugin_storage_with_legacy_fallback(monkeypatch, tmp_path):
+    import sys
+    import types
+    from plugins.proprioception import senses, tensor
+
+    home = tmp_path / "hermes-home"
+    data_dir = home / "plugin-data" / "proprioception"
+    storage_mod = types.ModuleType("plugins.plugin_storage")
+    storage_mod.plugin_data_dir = lambda name: data_dir
+    monkeypatch.setitem(sys.modules, "plugins.plugin_storage", storage_mod)
+    monkeypatch.setattr(senses, "_hermes_home", lambda: home)
+
+    # Fresh install -> plugin-data/proprioception/tensor.db
+    assert tensor.db_path({}) == data_dir / "tensor.db"
+
+    # Legacy tensor.db present -> preserved automatically
+    legacy = home / "proprioception" / "tensor.db"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"")
+    assert tensor.db_path({}) == legacy

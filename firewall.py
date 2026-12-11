@@ -28,9 +28,11 @@ Design constraints (each a panel requirement):
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -110,13 +112,34 @@ def _consume_signal(session_id: str) -> bool:
     return ts is not None and (time.monotonic() - ts) < _SIGNAL_TTL
 
 
+def _firewall_log_path() -> Path:
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+
+        return Path(plugin_data_dir("proprioception")) / "firewall.log"
+    except Exception:
+        pass
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home()) / "plugin-data" / "proprioception" / "firewall.log"
+    except Exception:
+        pass
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        base = Path(env)
+    elif os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA")
+        base = (Path(local) / "hermes") if local else (Path.home() / ".hermes")
+    else:
+        base = Path.home() / ".hermes"
+    return base / "plugin-data" / "proprioception" / "firewall.log"
+
+
 def _log_activation(msg: str) -> None:
     logger.warning("proprioception firewall: %s", msg)
     try:
-        import os
-        from pathlib import Path
-
-        p = Path(os.environ.get("LOCALAPPDATA", ".")) / "hermes" / "logs" / "proprioception-firewall.log"
+        p = _firewall_log_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")

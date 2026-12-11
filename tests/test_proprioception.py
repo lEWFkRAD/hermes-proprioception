@@ -726,3 +726,104 @@ def test_clock_config_sanitized_to_bool(monkeypatch):
         lambda: {"proprioception": {"enabled": True}},
     )
     assert get_settings()["clock"] is False  # absent -> default off
+
+
+# ---------------------------------------------------------------------------
+# context-fill accuracy & clamping (issue #1) + zero private core imports
+# ---------------------------------------------------------------------------
+
+def test_materialized_history_exceeding_window_clamps_and_does_not_repeat(monkeypatch):
+    """Context-engine materialized transcripts > window must clamp at 100% and stay quiet."""
+    cfg = lambda: _settings(context_window=131072, min_interval_seconds=0)  # noqa: E731
+    _install_dashboard(monkeypatch, _dashboard_payload({"agg": "ok"}))
+
+    # ~274k rough tokens against a 131k window (exact shape from issue #1)
+    huge_turn1 = [{"role": "user", "content": "x" * (274_000 * 4)}]
+    first = _beat(session="lcm1", history=huge_turn1, cfg=cfg())
+    assert first is not None
+    assert "rough, clamped" in first
+    assert "~274k" not in first
+    assert "~131k of ~131k" in first
+
+    # Subsequent turns grow materialized history further (~314k -> ~351k):
+    # clamped bucket stays saturated -> no spurious delta emissions.
+    _refetch(monkeypatch, _dashboard_payload({"agg": "ok"}))
+    huge_turn2 = [{"role": "user", "content": "x" * (314_000 * 4)}]
+    assert _beat(session="lcm1", history=huge_turn2, cfg=cfg()) is None
+
+    _refetch(monkeypatch, _dashboard_payload({"agg": "ok"}))
+    huge_turn3 = [{"role": "user", "content": "x" * (351_000 * 4)}]
+    assert _beat(session="lcm1", history=huge_turn3, cfg=cfg()) is None
+
+
+def test_upward_crossing_into_oversized_history_caps_at_100_percent(monkeypatch):
+    cfg = lambda: _settings(context_window=10_000, min_interval_seconds=0)  # noqa: E731
+    _install_dashboard(monkeypatch, _dashboard_payload({"agg": "ok"}))
+
+    small = [{"role": "user", "content": "x" * 400}]
+    assert _beat(session="lcm2", history=small, cfg=cfg()) is None
+
+    _refetch(monkeypatch, _dashboard_payload({"agg": "ok"}))
+    oversized = [{"role": "user", "content": "x" * (30_000 * 4)}]  # ~30k > 10k window
+    beat = _beat(session="lcm2", history=oversized, cfg=cfg())
+    assert beat is not None
+    assert "context fill climbed past 85%" in beat
+    assert "now ~100% of ~10k, rough, clamped" in beat
+
+
+def test_provider_prompt_tokens_take_precedence_over_materialized_history(monkeypatch):
+    """Provider-reported usage (including cache reads) overrides oversized history."""
+    cfg = lambda: _settings(context_window=131072, min_interval_seconds=0)  # noqa: E731
+    _install_dashboard(monkeypatch, _dashboard_payload({"agg": "ok"}))
+
+    # Materialized transcript is ~274k rough tokens, but provider saw 20k prompt tokens.
+    huge_with_usage = [
+        {"role": "user", "content": "x" * (274_000 * 4)},
+        {"role": "assistant", "content": "ok", "usage": {"prompt_tokens": 20_000}},
+    ]
+    assert _beat(session="prov1", history=huge_with_usage, cfg=cfg()) is None
+
+    # Anthropic-style usage (input_tokens + cache_read_input_tokens) crossing 70%:
+    _refetch(monkeypatch, _dashboard_payload({"agg": "ok"}))
+    huge_crossing = [
+        {"role": "user", "content": "x" * (314_000 * 4)},
+        {
+            "role": "assistant",
+            "content": "ok",
+            "usage": {"input_tokens": 10_000, "cache_read_input_tokens": 90_000},
+        },
+    ]
+    beat = _beat(session="prov1", history=huge_crossing, cfg=cfg())
+    assert beat is not None
+    assert "context fill climbed past 70%" in beat
+    assert "provider prompt" in beat
+    assert "~76%" in beat
+
+
+def test_last_turn_usage_takes_precedence_and_no_private_model_metadata_import(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "agent.model_metadata", None)
+    cfg = _settings(context_window=100_000, min_interval_seconds=0)
+    _install_dashboard(monkeypatch, _dashboard_payload({"agg": "ok"}))
+
+    huge = [{"role": "user", "content": "x" * (250_000 * 4)}]
+    # last_turn reports 15k prompt tokens -> green baseline stays silent
+    beat = heartbeat.build_heartbeat(
+        session_id="prov2",
+        conversation_history=huge,
+        settings=cfg,
+        last_turn={"has_data": True, "was_fallback": False, "usage": {"prompt_tokens": 15_000}},
+    )
+    assert beat is None
+
+    # Local rough estimator handles multimodal image blocks without charging base64 length.
+    img_msg = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "describe this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 200_000}},
+        ],
+    }]
+    est = heartbeat._estimate_context_tokens(img_msg)
+    assert 900 <= est <= 1200

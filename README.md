@@ -70,9 +70,15 @@ everything to a local-model session, almost nothing to a cloud session).
 
 ## Install
 
-Drop this directory into `~/.hermes/plugins/proprioception/` (or
+Install with the Hermes 1.0 plugin CLI:
+
+```
+hermes plugins install https://github.com/lEWFkRAD/hermes-proprioception --enable
+```
+
+Or drop this directory into `~/.hermes/plugins/proprioception/` (or
 `%LOCALAPPDATA%\hermes\plugins\proprioception\` on Windows), then enable it
-in `~/.hermes/config.yaml`:
+in `<hermes_home>/config.yaml`:
 
 ```yaml
 proprioception:
@@ -123,9 +129,10 @@ python -m pytest -q
 ```
 
 The suite runs against this checkout exactly as the Hermes loader would
-import it (package path `plugins.proprioception`). It imports Hermes
-internals (`hermes_cli.config`, `agent.model_metadata`, `gateway.status`),
-so `hermes-agent` must be installed — that is the plugin's host contract.
+import it (package path `plugins.proprioception`). It rides the public Hermes
+plugin surface (`hermes_cli.config`, `hermes_constants`,
+`plugins.plugin_storage`, `gateway.status`) and falls back cleanly when
+running standalone.
 
 ## Disclosures (what a user should know before installing)
 
@@ -136,8 +143,8 @@ so `hermes-agent` must be installed — that is the plugin's host contract.
 - **Reads outside its own data:** `gateway_state.json`, `config.yaml`
   (read-only), and — only if you enable the `staleness` sense — your
   `memories/MEMORY.md`, to date-stamp remembered facts.
-- **Writes:** its own state/log files under the Hermes home
-  (`proprioception/`, `logs/proprioception-firewall.log`); with
+- **Writes:** its own state/log files under Hermes's durable plugin storage
+  (`<hermes_home>/plugin-data/proprioception/`); with
   `tools/body-schema-gen.py` installed as a scheduled job, one marked block
   inside `SOUL.md` (timestamped `.bak` rotation, never a git repo).
 - **No self-updating code, no core patching.** It registers hooks and one
